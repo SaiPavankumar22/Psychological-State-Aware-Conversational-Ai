@@ -1,3 +1,4 @@
+const $ = (id) => document.getElementById(id);
 /* ============================================================
    Application Logic
    ============================================================ */
@@ -8,13 +9,26 @@ let audioChunks = [];
 let ws;
 let isRecording = false;
 let stream;
+let playback;
+let reveal = 0;
+const mobile = matchMedia('(max-width:800px)');
+function toggleSidebar() {
+  document.body.classList.toggle(mobile.matches ? 'drawer' : 'collapsed');
+}
+function closeSidebar() {
+  document.body.classList.remove('drawer');
+}
+const voice = $('voiceSelect');
+voice.onchange = () => {
+  $('voiceLabel').textContent = voice.selectedOptions[0].text.split(' ·')[0];
+};
+voice.onchange();
 let lastSentPayload = null;
 let wsReconnectAttempts = 0;
 const WS_MAX_RECONNECT = 5;
 const WS_BASE_DELAY = 1000;
 
 // --- DOM References ---
-const $ = (id) => document.getElementById(id);
 
 const ringArea = document.querySelector('.ring-area');
 const ring = $('assistantRing');
@@ -53,8 +67,11 @@ function getOrCreateSessionId() {
 let sessionId = getOrCreateSessionId();
 
 function getLocalSessions() {
-  try { return JSON.parse(localStorage.getItem('chatSessions') || '[]'); }
-  catch { return []; }
+  try {
+    return JSON.parse(localStorage.getItem('chatSessions') || '[]');
+  } catch {
+    return [];
+  }
 }
 
 function saveLocalSessions(sessions) {
@@ -65,14 +82,16 @@ function upsertLocalSession(id, title, turns) {
   const sessions = getLocalSessions();
   const existing = sessions.find((s) => s.session_id === id);
   if (existing) {
-    if (title) existing.title = title;
+    if (title && existing.title === 'New Conversation') existing.title = title.slice(0, 50);
     if (turns !== undefined) existing.turn_count = turns;
     existing.last_updated = new Date().toISOString();
   } else {
     sessions.unshift({
-      session_id: id, title: title || 'New Conversation',
+      session_id: id,
+      title: title?.slice(0, 50) || 'New Conversation',
       turn_count: turns || 0,
-      created_at: new Date().toISOString(), last_updated: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      last_updated: new Date().toISOString(),
     });
   }
   sessions.sort((a, b) => (b.last_updated || '').localeCompare(a.last_updated || ''));
@@ -103,22 +122,37 @@ function renderSidebar() {
     return;
   }
 
-  sessionList.innerHTML = sessions.map((s) => {
-    const isActive = s.session_id === sessionId;
-    const date = new Date(s.last_updated);
-    const timeStr = date.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-    const title = s.title || 'New Conversation';
-    const turns = s.turn_count || 0;
-    return `
-      <div class="session-item ${isActive ? 'active' : ''}" onclick="switchToSession('${s.session_id}')">
-        <div class="session-info">
+  sessionList.innerHTML = sessions
+    .map((s) => {
+      const isActive = s.session_id === sessionId;
+      const date = new Date(s.last_updated);
+      const timeStr = date.toLocaleString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      const title = s.title || 'New Conversation';
+      const turns = s.turn_count || 0;
+      return `
+      <div class="session-item ${isActive ? 'active' : ''}">
+        <button class="session-info" data-session="${escapeHtml(s.session_id)}">
           <div class="session-title">${escapeHtml(title)}</div>
           <div class="session-meta">${timeStr} · ${turns} turn${turns !== 1 ? 's' : ''}</div>
-        </div>
-        <button class="delete-btn" onclick="deleteSession(event, '${s.session_id}')" title="Delete">✕</button>
+        </button>
+        <button class="delete-btn" aria-label="Delete conversation" title="Delete">✕</button>
       </div>`;
-  }).join('');
+    })
+    .join('');
 }
+
+$('sessionList').onclick = (event) => {
+  const row = event.target.closest('.session-item');
+  if (!row) return;
+  const id = row.querySelector('[data-session]').dataset.session;
+  if (event.target.closest('.delete-btn')) deleteSession(event, id);
+  else switchToSession(id);
+};
 
 async function loadSessions() {
   renderSidebar();
@@ -127,23 +161,41 @@ async function loadSessions() {
     if (resp.ok) {
       const data = await resp.json();
       if (data.sessions && data.sessions.length > 0) {
-        for (const s of data.sessions) upsertLocalSession(s.session_id, s.title, s.turn_count);
+        const merged = new Map(getLocalSessions().map((s) => [s.session_id, s]));
+        for (const session of data.sessions) {
+          const local = merged.get(session.session_id);
+          if (!local || session.turn_count > local.turn_count) merged.set(session.session_id, session);
+        }
+        saveLocalSessions(
+          [...merged.values()].sort((a, b) => b.last_updated.localeCompare(a.last_updated)).slice(0, 50),
+        );
         renderSidebar();
       }
     }
-  } catch { /* localStorage sidebar works offline */ }
+  } catch {
+    /* localStorage sidebar works offline */
+  }
 }
 
 // ============================================================
 // SESSION MANAGEMENT
 // ============================================================
 
+function canNavigate() {
+  if (!startBtn.disabled) return true;
+  showStatus('Finish the current turn first');
+  return false;
+}
 async function createNewSession() {
+  if (!canNavigate()) return;
+  closeSidebar();
   try {
     const resp = await fetch('/api/sessions/new', { method: 'POST' });
     const data = await resp.json();
     sessionId = data.session_id;
-  } catch { sessionId = 'local_' + Date.now(); }
+  } catch {
+    sessionId = 'local_' + Date.now();
+  }
   localStorage.setItem('currentSessionId', sessionId);
   upsertLocalSession(sessionId, 'New Conversation', 0);
   clearConversationUI();
@@ -152,6 +204,8 @@ async function createNewSession() {
 }
 
 function switchToSession(newId) {
+  if (!canNavigate()) return;
+  closeSidebar();
   if (newId === sessionId) return;
   sessionId = newId;
   localStorage.setItem('currentSessionId', sessionId);
@@ -160,21 +214,32 @@ function switchToSession(newId) {
 }
 
 async function deleteSession(event, id) {
+  if (!canNavigate()) return;
   event.stopPropagation();
   if (!confirm('Delete this conversation?')) return;
   removeLocalSession(id);
-  try { await fetch(`/api/sessions/${id}`, { method: 'DELETE' }); } catch {}
+  try {
+    await fetch(`/api/sessions/${id}`, { method: 'DELETE' });
+  } catch {}
   if (id === sessionId) await createNewSession();
   else renderSidebar();
   showStatus('Session deleted', 'success');
 }
 
+const originalDebug = $('debugSection').innerHTML;
 function clearConversationUI() {
+  reveal++;
+  emotionHistory.length = 0;
+  $('debugSection').innerHTML = originalDebug;
+  turnCount.textContent = getLocalSessions().find((s) => s.session_id === sessionId)?.turn_count || 0;
+  modeBadge.textContent = 'Instant';
+  document.querySelectorAll('.meters strong').forEach((el) => (el.textContent = '—'));
+  document.querySelectorAll('.track div').forEach((el) => (el.style.width = '0'));
   transcriptEl.textContent = '';
   responseEl.textContent = '';
   transcriptBox.classList.add('hidden');
   responseBox.classList.add('hidden');
-  stateInfo.classList.add('hidden');
+
   hideThinking();
 }
 
@@ -182,7 +247,9 @@ function clearConversationUI() {
 // SEARCH / EXPORT / DEBUG
 // ============================================================
 
-function filterSessions() { renderSidebar(); }
+function filterSessions() {
+  renderSidebar();
+}
 
 function exportConversation() {
   const sessions = getLocalSessions();
@@ -204,7 +271,14 @@ function exportConversation() {
 
 function toggleDebugPanels() {
   const section = $('debugSection');
-  section.style.display = section.style.display === 'none' ? '' : 'none';
+  closeSidebar();
+  const open = section.style.display === 'none';
+  section.style.display = open ? '' : 'none';
+  $('details').setAttribute('aria-expanded', open);
+  if (open) {
+    section.scrollIntoView();
+    drawSparkline();
+  }
 }
 
 // ============================================================
@@ -263,10 +337,16 @@ function stripMarkdown(text) {
 // ============================================================
 
 async function streamText(element, text) {
+  const token = ++reveal;
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    element.textContent = stripMarkdown(text);
+    return;
+  }
   const clean = stripMarkdown(text);
   element.textContent = '';
   const words = clean.split(/(\s+)/);
   for (let i = 0; i < words.length; i++) {
+    if (token !== reveal) return;
     element.textContent += words[i];
     const delay = words[i].trim() ? Math.random() * 18 + 8 : 4;
     await new Promise((r) => setTimeout(r, delay));
@@ -278,7 +358,10 @@ async function streamText(element, text) {
 // ============================================================
 
 function browserSpeak(text, onEnd) {
-  if (!('speechSynthesis' in window) || !text) { if (onEnd) onEnd(); return; }
+  if (!('speechSynthesis' in window) || !text) {
+    if (onEnd) onEnd();
+    return;
+  }
   window.speechSynthesis.cancel();
   const utterance = new SpeechSynthesisUtterance(stripMarkdown(text));
   utterance.rate = 1.0;
@@ -287,8 +370,12 @@ function browserSpeak(text, onEnd) {
   if (preferred) utterance.voice = preferred;
   setRingState('speaking');
   statusEl.textContent = 'Speaking...';
-  utterance.onend = () => { if (onEnd) onEnd(); };
-  utterance.onerror = () => { if (onEnd) onEnd(); };
+  utterance.onend = () => {
+    if (onEnd) onEnd();
+  };
+  utterance.onerror = () => {
+    if (onEnd) onEnd();
+  };
   window.speechSynthesis.speak(utterance);
 }
 if ('speechSynthesis' in window) {
@@ -319,7 +406,9 @@ function drawSparkline() {
   canvas.width = rect.width * dpr;
   canvas.height = rect.height * dpr;
   ctx.scale(dpr, dpr);
-  const w = rect.width, h = rect.height, pad = 4;
+  const w = rect.width,
+    h = rect.height,
+    pad = 4;
   ctx.clearRect(0, 0, w, h);
 
   const vals = emotionHistory.map((d) => (d.valence + 1) / 2);
@@ -327,7 +416,10 @@ function drawSparkline() {
 
   function drawLine(data, color) {
     const step = (w - pad * 2) / Math.max(data.length - 1, 1);
-    ctx.beginPath(); ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.lineJoin = 'round';
     for (let i = 0; i < data.length; i++) {
       const x = pad + i * step;
       const y = h - pad - data[i] * (h - pad * 2);
@@ -347,12 +439,7 @@ function updateEmotionRing(ringId, value, maxVal) {
   const el = $(ringId);
   if (!el) return;
   const pct = Math.min(Math.abs(value) / maxVal, 1);
-  const offset = 100 - (pct * 100);
-  el.style.strokeDashoffset = offset;
-  // Color based on value
-  if (value > 0.3) el.style.stroke = '#34d399';
-  else if (value < -0.3 || value > 0.6) el.style.stroke = '#f87171';
-  else el.style.stroke = '#8b5cf6';
+  el.style.width = `${pct * 100}%`;
 }
 
 // ============================================================
@@ -366,26 +453,22 @@ function updateState(data) {
   const val = s.valence;
   $('valence').textContent = val > 0 ? `+${val.toFixed(2)}` : val.toFixed(2);
   updateEmotionRing('valenceRing', (val + 1) / 2, 1);
-  $('valenceEmoji').textContent = val > 0.3 ? '😊' : val < -0.3 ? '😔' : '😐';
 
   const ar = s.arousal;
   $('arousal').textContent = `${(ar * 100).toFixed(0)}%`;
   updateEmotionRing('arousalRing', ar, 1);
-  $('arousalEmoji').textContent = ar > 0.6 ? '🔥' : ar > 0.3 ? '⚡' : '😴';
 
   const cl = s.clarity;
   $('clarity').textContent = `${(cl * 100).toFixed(0)}%`;
   updateEmotionRing('clarityRing', cl, 1);
-  $('clarityEmoji').textContent = cl > 0.7 ? '💡' : cl > 0.4 ? '🤔' : '❓';
 
   const st = s.stress;
   $('stress').textContent = `${(st * 100).toFixed(0)}%`;
   updateEmotionRing('stressRing', st, 1);
-  $('stressEmoji').textContent = st > 0.6 ? '😰' : st > 0.3 ? '😐' : '😌';
 
   turnCount.textContent = data.turn_count;
 
-  if (data.emotional_mode === 'trend') {
+  if ((data.emotional_mode || s.mode) === 'trend') {
     modeBadge.innerHTML = '<span class="mode-dot"></span>Trend';
     modeBadge.className = 'mode-pill trend';
   } else {
@@ -397,9 +480,16 @@ function updateState(data) {
 function updateTrendIndicator(elementId, trend) {
   const el = $(elementId);
   if (!el) return;
-  if (trend > 0.05) { el.textContent = '↗'; el.className = 'trend trend-up'; }
-  else if (trend < -0.05) { el.textContent = '↘'; el.className = 'trend trend-down'; }
-  else { el.textContent = '→'; el.className = 'trend trend-stable'; }
+  if (trend > 0.05) {
+    el.textContent = '↗';
+    el.className = 'trend trend-up';
+  } else if (trend < -0.05) {
+    el.textContent = '↘';
+    el.className = 'trend trend-down';
+  } else {
+    el.textContent = '→';
+    el.className = 'trend trend-stable';
+  }
 }
 
 function updateMemoryView(data) {
@@ -432,14 +522,16 @@ function updateMemoryView(data) {
 
   const turnsContainer = $('memRecentTurns');
   if (mem.recent_turns.length > 0) {
-    turnsContainer.innerHTML = mem.recent_turns.map((turn, idx) => {
-      const turnNum = data.turn_count - mem.recent_turns.length + idx + 1;
-      return `<div class="debug-turn">
+    turnsContainer.innerHTML = mem.recent_turns
+      .map((turn, idx) => {
+        const turnNum = data.turn_count - mem.recent_turns.length + idx + 1;
+        return `<div class="debug-turn">
         <div class="debug-turn-meta">Turn ${turnNum} · ${turn.topic}</div>
         <div class="debug-turn-user">👤 ${escapeHtml(turn.user)}</div>
         <div class="debug-turn-ai">🤖 ${escapeHtml(turn.ai)}</div>
       </div>`;
-    }).join('');
+      })
+      .join('');
   }
 
   if (mem.dialogue_state.recent_intents.length > 0) {
@@ -525,7 +617,8 @@ function connectWebSocket() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     ws = new WebSocket(`${protocol}//${window.location.host}/ws/conversation`);
 
-    ws.onopen = () => { wsReconnectAttempts = 0; resolve(ws); };
+    const socket = ws;
+    ws.onopen = () => resolve(socket);
 
     let fullReply = '';
     ws.onmessage = async (event) => {
@@ -533,7 +626,10 @@ function connectWebSocket() {
         const data = JSON.parse(event.data);
 
         if (data.error) {
-          hideThinking(); showError(data.error); resetUI(); lastSentPayload = null;
+          hideThinking();
+          showError(data.error);
+          resetUI();
+          lastSentPayload = null;
           return;
         }
 
@@ -541,7 +637,7 @@ function connectWebSocket() {
         if (data.status === 'thinking') {
           showThinking('Analyzing your voice...');
           setRingState('processing');
-          statusEl.textContent = 'Listening...';
+          statusEl.textContent = 'Processing…';
           return;
         }
 
@@ -582,20 +678,22 @@ function connectWebSocket() {
 
         // --- audio ready ---
         if (data.status === 'audio_ready') {
-          hideThinking(); lastSentPayload = null;
+          hideThinking();
+          lastSentPayload = null;
           $('voiceDetail').textContent += data.tts_audio ? ' · Azure' : ' · browser fallback';
           if (data.tts_audio) {
             playAzureAudio(data.tts_audio, fullReply);
           } else {
             browserSpeak(fullReply, () => {
-              resetUI(); ws.close();
+              resetUI();
             });
           }
           return;
         }
 
         // --- fallback: legacy full response ---
-        hideThinking(); lastSentPayload = null;
+        hideThinking();
+        lastSentPayload = null;
         transcriptBox.classList.remove('hidden');
         transcriptEl.textContent = data.transcript;
         responseBox.classList.remove('hidden');
@@ -608,16 +706,21 @@ function connectWebSocket() {
         if (data.tts_audio) {
           playAzureAudio(data.tts_audio, data.llm_reply);
         } else {
-          browserSpeak(data.llm_reply, () => { resetUI(); ws.close(); });
+          browserSpeak(data.llm_reply, () => {
+            resetUI();
+          });
         }
       } catch (e) {
         console.error('WS error:', e);
-        hideThinking(); showError('Error processing response'); resetUI();
+        hideThinking();
+        showError('Error processing response');
+        resetUI();
       }
     };
 
     ws.onerror = () => reject(new Error('WebSocket failed'));
-    ws.onclose = (event) => {
+    ws.onclose = () => {
+      if (socket !== ws || isRecording || ringArea.classList.contains('speaking')) return;
       if (lastSentPayload && wsReconnectAttempts < WS_MAX_RECONNECT) {
         const delay = WS_BASE_DELAY * Math.pow(2, wsReconnectAttempts);
         wsReconnectAttempts++;
@@ -629,10 +732,16 @@ function connectWebSocket() {
             ws.send(lastSentPayload);
           } catch {
             showError('Connection lost');
-            lastSentPayload = null; resetUI();
+            lastSentPayload = null;
+            resetUI();
           }
         }, delay);
-      } else if (!lastSentPayload) { resetUI(); }
+      } else {
+        if (lastSentPayload) showError('Connection lost');
+        lastSentPayload = null;
+        hideThinking();
+        resetUI();
+      }
     };
   });
 }
@@ -643,17 +752,34 @@ function playAzureAudio(base64Audio, fallbackText) {
   for (let i = 0; i < audioData.length; i++) audioArray[i] = audioData.charCodeAt(i);
   const audioBlob = new Blob([audioArray], { type: 'audio/wav' });
   const audioUrl = URL.createObjectURL(audioBlob);
-  const audio = new Audio(audioUrl);
+  const audio = (playback = new Audio(audioUrl));
   setRingState('speaking');
   statusEl.textContent = 'Speaking...';
   audio.play().catch(() => {
+    if (playback !== audio) return;
+    URL.revokeObjectURL(audioUrl);
+    playback = null;
     $('voiceDetail').textContent = 'Browser fallback · Azure playback failed';
-    browserSpeak(fallbackText, () => { resetUI(); ws.close(); });
+    browserSpeak(fallbackText, () => {
+      resetUI();
+    });
   });
-  audio.onended = () => { resetUI(); ws.close(); };
+  audio.onended = stopPlayback;
+}
+
+function stopPlayback() {
+  if (playback) {
+    playback.pause();
+    URL.revokeObjectURL(playback.src);
+    playback = null;
+  }
+  window.speechSynthesis?.cancel();
+  resetUI();
 }
 
 function resetUI() {
+  voice.disabled = false;
+  hideThinking();
   setRingState('');
   statusEl.textContent = 'Ready to listen';
   startBtn.disabled = false;
@@ -665,47 +791,84 @@ function resetUI() {
 // ============================================================
 
 async function startRecording() {
-  if (isRecording) return;
+  if (isRecording || startBtn.disabled) return;
+  startBtn.disabled = voice.disabled = true;
+  wsReconnectAttempts = 0;
+  statusEl.textContent = 'Preparing microphone…';
   try {
     transcriptBox.classList.add('hidden');
     responseBox.classList.add('hidden');
     hideThinking();
 
-    if (!ws || ws.readyState !== WebSocket.OPEN) await connectWebSocket();
-
     stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, sampleRate: 16000, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      audio: {
+        channelCount: 1,
+        sampleRate: 16000,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
     });
 
-    mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm;codecs=opus' });
+    const type = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg;codecs=opus'].find((t) =>
+      MediaRecorder.isTypeSupported(t),
+    );
+    mediaRecorder = new MediaRecorder(stream, type ? { mimeType: type } : {});
     audioChunks = [];
-    mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) audioChunks.push(e.data); };
+    mediaRecorder.ondataavailable = (e) => {
+      if (e.data.size > 0) audioChunks.push(e.data);
+    };
 
     mediaRecorder.onstop = async () => {
-      const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
-      const arrayBuffer = await audioBlob.arrayBuffer();
-      setRingState('processing');
-      statusEl.textContent = 'Processing...';
-      const base64Audio = btoa(new Uint8Array(arrayBuffer).reduce((data, byte) => data + String.fromCharCode(byte), ''));
-      const selectedVoice = $('voiceSelect').value;
-      const payload = JSON.stringify({ audio: base64Audio, session_id: sessionId, voice_name: selectedVoice });
-      lastSentPayload = payload;
-      ws.send(payload);
       stream.getTracks().forEach((track) => track.stop());
+      showThinking('Connecting…');
+      try {
+        const audioBlob = new Blob(audioChunks, { type: mediaRecorder.mimeType });
+        const arrayBuffer = await audioBlob.arrayBuffer();
+        setRingState('processing');
+        statusEl.textContent = 'Processing...';
+        const base64Audio = btoa(
+          new Uint8Array(arrayBuffer).reduce((data, byte) => data + String.fromCharCode(byte), ''),
+        );
+        const selectedVoice = $('voiceSelect').value;
+        const payload = JSON.stringify({
+          audio: base64Audio,
+          session_id: sessionId,
+          voice_name: selectedVoice,
+        });
+        await connectWebSocket();
+        lastSentPayload = payload;
+        ws.send(payload);
+      } catch {
+        lastSentPayload = null;
+        showError('Could not send recording');
+        resetUI();
+      }
     };
 
     mediaRecorder.start();
     isRecording = true;
     setRingState('listening');
     ringArea.classList.add('active');
-    statusEl.textContent = 'Listening... (press Stop when done)';
+    statusEl.textContent = 'Listening…';
     startBtn.disabled = true;
     stopBtn.disabled = false;
   } catch (error) {
+    stream?.getTracks().forEach((track) => track.stop());
     console.error('Recording error:', error);
-    showError('Microphone access denied or connection failed');
+    showError('Could not record. Check microphone access and browser support.');
     resetUI();
   }
+}
+
+function cancelRecording() {
+  if (!isRecording) return;
+  mediaRecorder.onstop = null;
+  mediaRecorder.stop();
+  stream.getTracks().forEach((track) => track.stop());
+  isRecording = false;
+  resetUI();
+  showStatus('Recording discarded');
 }
 
 function stopRecording() {
@@ -730,15 +893,16 @@ function escapeHtml(str) {
 // ============================================================
 
 document.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+  if (e.code === 'Escape') closeSidebar();
+  if (e.code === 'Escape' && isRecording) {
+    cancelRecording();
+    return;
+  }
+  if (e.target.matches('input, textarea, select, button:not(#startBtn):not(#stopBtn)')) return;
   if (e.code === 'Space' && !e.repeat) {
     e.preventDefault();
     if (isRecording) stopRecording();
     else if (!startBtn.disabled) startRecording();
-  }
-  if (e.code === 'Escape' && isRecording) {
-    stopRecording();
-    showError('Recording cancelled');
   }
 });
 
@@ -749,6 +913,95 @@ document.addEventListener('keydown', (e) => {
 document.addEventListener('DOMContentLoaded', () => {
   startBtn.addEventListener('click', startRecording);
   stopBtn.addEventListener('click', stopRecording);
-  renderSidebar();
+  clearConversationUI();
   loadSessions();
 });
+
+// Draw the voice illustration once at high resolution. Motion uses CSS transforms.
+function paintOrb() {
+  const ctx = ring.getContext('2d');
+  const { PI, sin, cos } = Math;
+  ctx.translate(360, 360);
+  ctx.scale(3.5, 3.5);
+  ctx.beginPath();
+  ctx.arc(0, 0, 99, 0, PI * 2);
+  ctx.clip();
+  function wash(x, y, r, color) {
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, color);
+    g.addColorStop(1, color.slice(0, 7) + '00');
+    ctx.fillStyle = g;
+    ctx.fillRect(-100, -100, 200, 200);
+  }
+  ctx.fillStyle = '#78d9c8';
+  ctx.fillRect(-100, -100, 200, 200);
+  wash(-55, -65, 140, '#ebffbd');
+  wash(65, -42, 100, '#c8f8e1');
+  wash(15, 65, 125, '#006766');
+  // Overlapping translucent silk folds with fine contour lines.
+  function fold(angle, offset, amp, phase, start, end) {
+    ctx.save();
+    ctx.rotate(angle);
+    for (let n = 0; n <= 140; n++) {
+      const t = n / 140;
+      ctx.beginPath();
+      ctx.moveTo(-130, 120);
+      for (let x = -130; x <= 130; x += 2) {
+        const y = offset + amp * sin(x * 0.026 + phase + t * 1.9) + t * 68 + 13 * cos(x * 0.041 - t * 3);
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(130, 120);
+      ctx.fillStyle = t < 0.45 ? start : end;
+      ctx.fill();
+      if (n % 3 === 0) {
+        ctx.strokeStyle = '#f0fff957';
+        ctx.lineWidth = 0.18;
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+  fold(-0.52, -52, 35, 1.3, '#00999609', '#03585709');
+  fold(0.58, -37, 38, -1.8, '#f3ffac08', '#0087800a');
+  fold(-0.68, -13, 30, 0.12, '#b6ffe609', '#0057590b');
+  fold(0.26, 25, 22, 1.6, '#6fffd409', '#053d4609');
+  wash(-69, -48, 70, '#fbffd19a');
+  wash(80, 20, 64, '#40d8dd8c');
+  wash(0, 90, 76, '#06555a92');
+  const rim = ctx.createRadialGradient(0, 0, 79, 0, 0, 99);
+  rim.addColorStop(0, '#ffffff00');
+  rim.addColorStop(0.86, '#e6ffef42');
+  rim.addColorStop(1, '#ffffffac');
+  ctx.fillStyle = rim;
+  ctx.fillRect(-100, -100, 200, 200);
+  const pixels = ctx.getImageData(0, 0, 720, 720);
+  for (let i = 0; i < pixels.data.length; i += 4) {
+    const noise = (Math.random() - 0.5) * 12;
+    for (let c = 0; c < 3; c++) pixels.data[i + c] += noise;
+  }
+  ctx.putImageData(pixels, 0, 0);
+}
+paintOrb();
+const waves = $('waves');
+new ResizeObserver(() => {
+  const w = waves.clientWidth,
+    h = waves.clientHeight;
+  waves.width = w * 2;
+  waves.height = h * 2;
+  const ctx = waves.getContext('2d');
+  ctx.scale(2, 2);
+  for (let i = 0; i < 36; i++) {
+    ctx.beginPath();
+    for (let x = 0; x <= w; x += 2) {
+      const u = (x - w / 2) / h,
+        t = i / 36;
+      const y =
+        h *
+        (0.5 + 0.16 * Math.sin(4 * u + t * 2.7) * Math.cos(2 * u - t * 0.8) + 0.07 * Math.sin(8 * u + t * 2));
+      ctx.lineTo(x, y);
+    }
+    ctx.lineWidth = 0.65;
+    ctx.strokeStyle = i < 18 ? '#58af9f40' : '#82b89144';
+    ctx.stroke();
+  }
+}).observe(waves);
