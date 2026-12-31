@@ -346,7 +346,7 @@ class HysteresisController:
         self.low_threshold = low_threshold
         self.high_threshold = high_threshold
         self.state = initial_state
-        self.last_transition_time = time.time()
+        self.last_transition_time = 0.0
         self.min_dwell_time = 1.5  # Reduced for faster response (was 2.0)
     
     def update(self, value: float, current_time: Optional[float] = None) -> bool:
@@ -496,6 +496,7 @@ class EmotionalStateTracker:
                 for name, dim in self.dimensions.items()
             },
             "mode_controller_state": self.mode_controller.state,
+            "mode_changed_at": self.mode_controller.last_transition_time,
         }
     
     @classmethod
@@ -513,4 +514,5 @@ class EmotionalStateTracker:
         
         tracker.mode_controller.state = data.get("mode_controller_state", False)
         
+        tracker.mode_controller.last_transition_time = data.get("mode_changed_at", 0.0)
         return tracker

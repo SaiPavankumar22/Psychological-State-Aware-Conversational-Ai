@@ -425,13 +425,12 @@ class ConversationalAI:
         self, 
         audio_data: str,
         session_id: str,
-        voice_name: str = "en-IN-KavyaNeural"
+        voice_name: str = "en-IN-NeerjaNeural"
     ) -> dict:
         """Process a conversation turn with full state management"""
         import asyncio
         from services.llm_client import psychological_llm_response
         from services.tts_azure import synthesize_azure_tts
-        from services.services import SER_LABELS
         
         should_retrieve = False
         retrieval_reason = "not_triggered"
@@ -487,7 +486,7 @@ class ConversationalAI:
                   f"jitter={acoustic_features['jitter']:.3f}")
             
             # === FUSION ===
-            ser_dict = dict(zip(SER_LABELS, audio_result.get("ser", [0, 0, 0, 0])))
+            ser_dict = audio_result["ser"]
             
             instant_psychological_state = self.fusion.fuse(
                 text=text_emotion,
@@ -712,7 +711,7 @@ class ConversationalAI:
                 "instant_state": instant_psychological_state,
                 "adaptive_state": {
                     k: v for k, v in adaptive_state.items() 
-                    if k not in ['trends', 'stability']
+                    if k != 'stability'
                 },
                 "tts_params": tts_params,
                 "model_outputs": {
@@ -808,7 +807,6 @@ class ConversationalAI:
         Returns transcript, emotions, and intermediate state for the next step.
         """
         import asyncio
-        from services.services import SER_LABELS
         
         lock = get_session_lock(session_id)
         async with lock:
@@ -842,7 +840,7 @@ class ConversationalAI:
             from services.services import extract_acoustic_features
             acoustic_features = extract_acoustic_features(wav_path, transcript)
             
-            ser_dict = dict(zip(SER_LABELS, audio_result.get("ser", [0, 0, 0, 0])))
+            ser_dict = audio_result["ser"]
             instant_psychological_state = self.fusion.fuse(
                 text=text_emotion,
                 ser=ser_dict,
@@ -897,9 +895,10 @@ class ConversationalAI:
                 "acoustic_features": acoustic_features,
                 "fusion": {"instant_state": instant_psychological_state},
                 "adaptive_state": {
-                    k: v for k, v in adaptive_state.items() if k not in ['trends', 'stability']
+                    k: v for k, v in adaptive_state.items() if k != 'stability'
                 },
                 "memory_context": memory_context,
+                "retrieval_reason": retrieval_reason,
                 "llm_context": conv_state.get_context_for_llm(),
                 "turn_count": current_turn,
                 "asr_latency_ms": asr_result['latency'] * 1000,
@@ -913,7 +912,7 @@ class ConversationalAI:
         self,
         asr_result: dict,
         session_id: str,
-        voice_name: str = "en-IN-KavyaNeural",
+        voice_name: str = "en-IN-NeerjaNeural",
     ) -> dict:
         """Step 2: Generate LLM reply + TTS audio from ASR results.
         Returns the full response payload.
@@ -1021,7 +1020,7 @@ class ConversationalAI:
             "emotional_mode": adaptive_state['mode'],
             "instant_state": instant_psychological_state,
             "adaptive_state": {
-                k: v for k, v in adaptive_state.items() if k not in ['trends', 'stability']
+                k: v for k, v in adaptive_state.items() if k != 'stability'
             },
             "tts_params": tts_params,
             "model_outputs": {
@@ -1057,7 +1056,10 @@ class ConversationalAI:
                     "current_topic": conv_state.dialogue_state.primary_topic,
                     "confidence": conv_state.dialogue_state.topic_confidence,
                 },
-                "long_term_memory": self.memory_orchestrator.get_memory_stats(session_id),
+                "long_term_memory": {
+                    "stats": self.memory_orchestrator.get_memory_stats(session_id),
+                    "last_retrieval": asr_result.get("retrieval_reason", "N/A"),
+                },
             },
         }
     
@@ -1066,10 +1068,10 @@ class ConversationalAI:
         self,
         asr_result: dict,
         session_id: str,
-        voice_name: str = "en-IN-KavyaNeural",
+        voice_name: str = "en-IN-NeerjaNeural",
     ) -> dict:
         """Step 2a: Generate LLM reply + compute TTS params (no audio synthesis).
-        Memory storage and session save happen in background.
+        Checkpoint the turn before returning; extract optional memories in background.
         Returns text + metadata for immediate display.
         """
         from services.llm_client import psychological_llm_response
@@ -1105,11 +1107,17 @@ class ConversationalAI:
         # Compute TTS params (fast, in-process)
         tts_params = tts_controller.compute(adaptive_state, response_text=llm_reply, voice_name=voice_name)
         
-        # --- Background: memory storage + session save ---
+        # Commit the controller and turn before returning from the Modal method.
+        # Optional memory extraction must not delay or prevent this checkpoint.
+        conv_state.add_turn(transcript, llm_reply, instant_psychological_state,
+                            topic=conv_state.dialogue_state.primary_topic)
+        async with lock:
+            save_session(session_id, session)
+            await update_session_metadata(session_id, conv_state, transcript)
+
         async def _background_persist():
             try:
-                conv_state.add_turn(transcript, llm_reply, instant_psychological_state, topic=conv_state.dialogue_state.primary_topic)
-                previous_topic = conv_state.dialogue_state.primary_topic if current_turn > 1 else None
+                previous_topic = conv_state.recent_turns[-2].topic if len(conv_state.recent_turns) > 1 else None
                 memory_decision = self.memory_orchestrator.detect_memory_worthiness(
                     user_text=transcript, system_response=llm_reply,
                     emotional_state=instant_psychological_state,
@@ -1130,11 +1138,6 @@ class ConversationalAI:
                     from services.llm_client import extract_semantic_facts
                     recent_turns_data = [{"user": t.user_utterance, "ai": t.system_response} for t in conv_state.recent_turns]
                     await asyncio.to_thread(self.memory_orchestrator.extract_semantic_memories, session_id, recent_turns_data, extract_semantic_facts)
-                # Session save
-                lock2 = get_session_lock(session_id)
-                async with lock2:
-                    save_session(session_id, session)
-                    await update_session_metadata(session_id, conv_state, transcript)
             except Exception as e:
                 logger.error(f"⚠️ Background persist failed: {e}")
         
@@ -1151,7 +1154,7 @@ class ConversationalAI:
             "emotional_mode": adaptive_state['mode'],
             "instant_state": instant_psychological_state,
             "adaptive_state": {
-                k: v for k, v in adaptive_state.items() if k not in ['trends', 'stability']
+                k: v for k, v in adaptive_state.items() if k != 'stability'
             },
             "model_outputs": {
                 "asr": {"transcript": transcript, "latency_ms": asr_result["asr_latency_ms"]},
@@ -1186,7 +1189,10 @@ class ConversationalAI:
                     "current_topic": conv_state.dialogue_state.primary_topic,
                     "confidence": conv_state.dialogue_state.topic_confidence,
                 },
-                "long_term_memory": self.memory_orchestrator.get_memory_stats(session_id),
+                "long_term_memory": {
+                    "stats": self.memory_orchestrator.get_memory_stats(session_id),
+                    "last_retrieval": asr_result.get("retrieval_reason", "N/A"),
+                },
             },
         }
     
@@ -1195,7 +1201,7 @@ class ConversationalAI:
         self,
         text: str,
         tts_params: dict,
-        voice_name: str = "en-IN-KavyaNeural",
+        voice_name: str = "en-IN-NeerjaNeural",
     ) -> dict:
         """Step 2b: Synthesize TTS audio for given text.
         Called separately so text can be displayed immediately while audio generates.
@@ -1490,7 +1496,7 @@ class ConversationalAI:
                 
                 audio_base64 = data['audio']
                 session_id = data['session_id']
-                voice_name = data.get('voice_name', 'en-IN-KavyaNeural')
+                voice_name = data.get('voice_name', 'en-IN-NeerjaNeural')
                 
                 if not check_rate_limit(session_id):
                     logger.warning(f"⚠️ Rate limit exceeded for session {session_id}")

@@ -527,6 +527,7 @@ function connectWebSocket() {
 
     ws.onopen = () => { wsReconnectAttempts = 0; resolve(ws); };
 
+    let fullReply = '';
     ws.onmessage = async (event) => {
       try {
         const data = JSON.parse(event.data);
@@ -565,6 +566,9 @@ function connectWebSocket() {
           transcriptBox.classList.remove('hidden');
           transcriptEl.textContent = data.transcript;
           responseBox.classList.remove('hidden');
+          fullReply = data.llm_reply_clean || data.llm_reply;
+          const t = data.tts_params;
+          if (t) $('voiceDetail').textContent = `${t.mode} · ${t.style} · rate ${t.rate} · pitch ${t.pitch}`;
           streamText(responseEl, data.llm_reply);
           updateState(data);
           updateMemoryView(data);
@@ -579,10 +583,11 @@ function connectWebSocket() {
         // --- audio ready ---
         if (data.status === 'audio_ready') {
           hideThinking(); lastSentPayload = null;
+          $('voiceDetail').textContent += data.tts_audio ? ' · Azure' : ' · browser fallback';
           if (data.tts_audio) {
-            playAzureAudio(data.tts_audio, responseEl.textContent || responseEl.innerText);
+            playAzureAudio(data.tts_audio, fullReply);
           } else {
-            browserSpeak(responseEl.textContent || responseEl.innerText, () => {
+            browserSpeak(fullReply, () => {
               resetUI(); ws.close();
             });
           }
@@ -642,6 +647,7 @@ function playAzureAudio(base64Audio, fallbackText) {
   setRingState('speaking');
   statusEl.textContent = 'Speaking...';
   audio.play().catch(() => {
+    $('voiceDetail').textContent = 'Browser fallback · Azure playback failed';
     browserSpeak(fallbackText, () => { resetUI(); ws.close(); });
   });
   audio.onended = () => { resetUI(); ws.close(); };

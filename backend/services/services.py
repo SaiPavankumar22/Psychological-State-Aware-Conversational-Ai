@@ -19,7 +19,7 @@ from transformers import (
 # LABEL DEFINITIONS
 # ===============================
 
-SER_LABELS = ["angry", "happy", "neutral", "sad"]
+SER_NAMES = {"neu": "neutral", "hap": "happy", "ang": "angry", "sad": "sad"}
 
 PSYCHOLOGICAL_EMOTIONS = [
     # Negative
@@ -317,6 +317,7 @@ class AudioEmotionService:
 
         return {
             "ast": ast,
-            "ser": ser_probs,
+            "ser": {SER_NAMES[self.ser_model.config.id2label[i]]: prob
+                    for i, prob in enumerate(ser_probs)},
             "latency": latency,
         }

@@ -26,9 +26,11 @@ import azure.cognitiveservices.speech as speechsdk
 
 AZURE_TTS_KEY    = os.getenv("AZURE_TTS_KEY")
 AZURE_REGION     = os.getenv("AZURE_TTS_REGION", "centralindia")
-DEFAULT_VOICE    = "en-IN-KavyaNeural"
+DEFAULT_VOICE    = "en-IN-NeerjaNeural"
 
 AVAILABLE_VOICES = [
+    DEFAULT_VOICE,
+    "en-US-AriaNeural",
     "en-IN-KavyaNeural",
     "en-IN-AnanyaNeural",
     "en-IN-AashiNeural",
@@ -38,30 +40,12 @@ AVAILABLE_VOICES = [
     "en-US-BrianMultilingualNeural",
 ]
 
-# Per-voice supported styles (Azure Neural TTS)
-# Only styles in this list will be used; others fall back to "assistant"
-_VOICE_STYLES: Dict[str, List[str]] = {
-    "en-IN-KavyaNeural":      ["assistant", "chat", "empathetic", "friendly", "serious", "cheerful"],
-    "en-IN-AnanyaNeural":      ["assistant", "chat", "empathetic", "friendly", "serious", "cheerful"],
-    "en-IN-AashiNeural":       ["assistant", "chat", "empathetic", "friendly", "serious", "cheerful"],
-    "en-US-AvaMultilingualNeural":  ["assistant", "chat", "empathetic", "friendly", "serious", "cheerful", "customerservice", "newscast-formal"],
-    "en-US-AndrewMultilingualNeural":["assistant", "chat", "empathetic", "friendly", "serious", "cheerful", "customerservice", "newscast-formal"],
-    "en-US-EmmaMultilingualNeural": ["assistant", "chat", "empathetic", "friendly", "serious", "cheerful", "customerservice", "newscast-formal"],
-    "en-US-BrianMultilingualNeural":["assistant", "chat", "empathetic", "friendly", "serious", "cheerful", "customerservice", "newscast-formal"],
-}
-
-# Fallback style for any unsupported style on any voice
-_STYLE_FALLBACK: Dict[str, str] = {
-    "calm":            "empathetic",
-    "newscast-casual": "newscast-formal",
-    "newscast":        "newscast-formal",
-    "assistant":       "assistant",
-    "empathetic":      "empathetic",
-    "friendly":        "friendly",
-    "cheerful":        "cheerful",
-    "serious":         "serious",
-    "chat":            "chat",
-    "customerservice": "customerservice",
+# Subset used by this controller, per Microsoft Speech language support.
+# Voices absent here still receive rate, pitch, volume and pauses.
+_VOICE_STYLES = {
+    DEFAULT_VOICE: {"empathetic", "cheerful", "newscast"},
+    "en-US-AriaNeural": {"empathetic", "cheerful", "friendly", "newscast-casual"},
+    "en-US-AndrewMultilingualNeural": {"empathetic"},
 }
 
 AUDIO_FORMAT = speechsdk.SpeechSynthesisOutputFormat.Riff16Khz16BitMonoPcm
@@ -91,7 +75,7 @@ class HysteresisController:
         self.high  = high
         self.dwell = dwell
         self.state = False
-        self._last_change = time.time()
+        self._last_change = 0.0
 
     def update(self, value: float) -> bool:
         now = time.time()
@@ -200,15 +184,14 @@ _STYLE_MATRIX: Dict[Tuple[str, str], str] = {
 def _resolve_style(mode: str, ctx: str, voice_name: str = "") -> str:
     raw_style = _STYLE_MATRIX.get((mode, ctx), _STYLE_MATRIX.get((mode, "neutral"), "assistant"))
     
-    # Validate style against the voice's supported styles
-    if voice_name:
-        supported = _VOICE_STYLES.get(voice_name, [])
-        if raw_style not in supported:
-            # Try the fallback map, then fall back to "assistant"
-            raw_style = _STYLE_FALLBACK.get(raw_style, "assistant")
-            if raw_style not in supported:
-                raw_style = "assistant"
-    return raw_style
+    supported = _VOICE_STYLES.get(voice_name or DEFAULT_VOICE, set())
+    if mode in ("deescalation", "support"):
+        raw_style = "empathetic"
+    elif raw_style == "newscast-casual" and "newscast" in supported:
+        raw_style = "newscast"
+    elif mode == "neutral" and ctx == "empathy":
+        raw_style = "empathetic"
+    return raw_style if raw_style in supported else "default"
 
 
 # =====================================================
@@ -262,8 +245,8 @@ class TTSController:
 
         # --- Hysteresis gates (reduced dwell for faster adaptation) ---
         self.stress_gate    = HysteresisController(0.30, 0.60, dwell=2.0)
-        self.arousal_gate   = HysteresisController(0.25, 0.55, dwell=2.0)
-        self.valence_gate   = HysteresisController(-0.25, 0.30, dwell=2.0)
+        self.arousal_gate   = HysteresisController(0.20, 0.32, dwell=2.0)
+        self.valence_gate   = HysteresisController(0.10, 0.30, dwell=2.0)
         self.support_gate   = HysteresisController(0.35, 0.55, dwell=2.5)
 
         # --- Exponential smoothing ---
@@ -427,7 +410,7 @@ class TTSController:
             return "deescalation"
 
         # 3. Sad / emotionally low — needs warmth
-        if needs_support and v < -0.15:
+        if v < -0.25 or (needs_support and v < -0.15):
             return "support"
 
         # 4. Confused / unclear speech
@@ -435,7 +418,7 @@ class TTSController:
             return "clarification"
 
         # 5. Joyful and energized
-        if is_positive and high_arousal and cl > 0.55:
+        if is_positive and v > 0.1 and high_arousal and cl > 0.55:
             return "celebration"
 
         # 6. Trending positive
@@ -480,6 +463,8 @@ class TTSController:
             "current_pitch":      self.current_pitch,
             "current_volume":     self.current_volume,
             "current_mode":       self.current_mode,
+            "gate_times": {name: getattr(self, name)._last_change for name in
+                           ("stress_gate", "arousal_gate", "valence_gate", "support_gate")},
             "stress_gate_state":  self.stress_gate.state,
             "arousal_gate_state": self.arousal_gate.state,
             "valence_gate_state": self.valence_gate.state,
@@ -503,6 +488,8 @@ class TTSController:
         ctrl.arousal_gate.state = data.get("arousal_gate_state", False)
         ctrl.valence_gate.state = data.get("valence_gate_state", False)
         ctrl.support_gate.state = data.get("support_gate_state", False)
+        for name in ("stress_gate", "arousal_gate", "valence_gate", "support_gate"):
+            getattr(ctrl, name)._last_change = data.get("gate_times", {}).get(name, 0.0)
         ctrl._style_queue       = data.get("_style_queue", [])
         return ctrl
 
@@ -578,20 +565,16 @@ def _build_ssml(text: str, params: Dict, voice_name: str) -> str:
             count=1
         )
 
-    ssml = f"""\
-<speak version="1.0"
- xmlns="http://www.w3.org/2001/10/synthesis"
- xmlns:mstts="http://www.w3.org/2001/mstts"
- xml:lang="en-US">
- <voice name="{voice_name}">
-  {leading_pause}
-  <mstts:express-as style="{style}" styledegree="{degree}">
-   <prosody rate="{rate}" pitch="{pitch}" volume="{volume}">
-    {safe_text}
-   </prosody>
-  </mstts:express-as>
- </voice>
-</speak>"""
+    if voice_name not in AVAILABLE_VOICES:
+        raise ValueError("Unsupported voice")
+    locale = voice_name[:5]
+    speech = f'<prosody rate="{rate}" pitch="{pitch}" volume="{volume}">{safe_text}</prosody>'
+    if style in _VOICE_STYLES.get(voice_name, set()):
+        speech = f'<mstts:express-as style="{style}" styledegree="{degree}">{speech}</mstts:express-as>'
+    ssml = f'''<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis"
+ xmlns:mstts="http://www.w3.org/2001/mstts" xml:lang="{locale}">
+ <voice name="{voice_name}">{leading_pause}{speech}</voice>
+</speak>'''
     return ssml
 
 

@@ -71,6 +71,8 @@
         <div class="voice-pill">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
           <select id="voiceSelect">
+            <option value="en-IN-NeerjaNeural">Neerja · expressive</option>
+            <option value="en-US-AriaNeural">Aria · expressive</option>
             <option value="en-IN-KavyaNeural">Kavya</option>
             <option value="en-IN-AnanyaNeural">Ananya</option>
             <option value="en-IN-AashiNeural">Aashi</option>
@@ -201,6 +203,8 @@
           </button>
           <div class="debug-body">
             <div class="debug-group">
+              <div class="debug-group-title">Voice delivery</div>
+              <div id="voiceDetail">—</div>
               <div class="debug-group-title">ASR (Whisper)</div>
               <div id="modelASR"><div class="debug-row"><span>—</span></div></div>
             </div>
