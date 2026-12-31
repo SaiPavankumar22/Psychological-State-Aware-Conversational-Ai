@@ -63,7 +63,6 @@ button:disabled {
   cursor: wait;
 }
 :focus-visible,
-.picker:focus-within,
 .searchBox:focus-within {
   outline: 3px solid #52a297;
   outline-offset: 2px;
@@ -223,8 +222,12 @@ header b {
   border-left: 1px solid var(--line);
   padding-left: 19px;
 }
-.picker {
+.voice-picker {
+  position: relative;
   margin-left: auto;
+  z-index: 1;
+}
+.picker {
   border-radius: 30px;
   padding: 10px 16px;
   background: #ffffffbd;
@@ -240,11 +243,68 @@ header b {
 .down {
   width: 14px;
 }
-.picker select {
+.picker[aria-expanded='true'] .down {
+  transform: rotate(180deg);
+}
+.picker:disabled {
+  opacity: 0.65;
+}
+#voiceList {
   position: absolute;
-  inset: 0;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(268px, calc(100vw - 40px));
+  max-height: calc(100dvh - 96px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: #fff;
+  box-shadow:
+    0 14px 40px #123c3221,
+    0 2px 6px #123c3208;
+}
+#voiceList h2 {
+  padding: 10px 12px 6px;
+  font-size: 10px;
+}
+#voiceList h2:not(:first-child) {
+  margin-top: 6px;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+#voiceList button {
   width: 100%;
-  opacity: 0;
+  min-height: 44px;
+  padding: 10px 12px;
+  scroll-margin: 6px;
+}
+#voiceList button:hover {
+  background: #f1f6f2;
+}
+#voiceList button[aria-pressed='true'] {
+  background: #e4f3eb;
+  color: #125444;
+  font-weight: 600;
+}
+#voiceList button[aria-pressed='true']::after {
+  content: '';
+  margin-left: auto;
+  width: 6px;
+  height: 12px;
+  border: solid var(--green);
+  border-width: 0 2px 2px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+#voiceList small {
+  color: var(--green);
+  font-size: 11px;
+  font-weight: 500;
+  border-radius: 10px;
+  background: #f5fbf7;
+  padding: 2px 7px;
+  border: 1px solid #cfe5da;
 }
 .stage {
   flex: 1;

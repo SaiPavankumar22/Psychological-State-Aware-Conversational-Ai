@@ -19,10 +19,48 @@ function closeSidebar() {
   document.body.classList.remove('drawer');
 }
 const voice = $('voiceSelect');
-voice.onchange = () => {
-  $('voiceLabel').textContent = voice.selectedOptions[0].text.split(' ·')[0];
-};
-voice.onchange();
+const voiceList = $('voiceList');
+const voiceOptions = [...voiceList.querySelectorAll('button')];
+const voicePicker = voice.parentElement;
+function selectVoice(option) {
+  voice.value = option.value;
+  const name = option.querySelector('span').textContent;
+  $('voiceLabel').textContent = name;
+  voice.setAttribute('aria-label', `Assistant voice: ${name}`);
+  voiceOptions.forEach((item) => item.setAttribute('aria-pressed', item === option));
+}
+function setPickerOpen(open) {
+  voiceList.hidden = !open;
+  voice.setAttribute('aria-expanded', open);
+  if (open) voiceList.querySelector('[aria-pressed="true"]').focus();
+}
+selectVoice(voiceList.querySelector('[aria-pressed="true"]'));
+voice.onclick = () => setPickerOpen(voiceList.hidden);
+voiceOptions.forEach((option) => {
+  option.onclick = () => {
+    selectVoice(option);
+    setPickerOpen(false);
+    voice.focus();
+  };
+});
+voicePicker.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !voiceList.hidden) {
+    setPickerOpen(false);
+    voice.focus();
+  } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+    event.preventDefault();
+    if (voiceList.hidden) return setPickerOpen(true);
+    const count = voiceOptions.length;
+    const delta = event.key === 'ArrowDown' ? 1 : -1;
+    const next = (voiceOptions.indexOf(event.target) + delta + count) % count;
+    voiceOptions[event.key === 'Home' ? 0 : event.key === 'End' ? count - 1 : next].focus();
+  }
+});
+function dismissVoicePicker(event) {
+  if (!voiceList.hidden && !voicePicker.contains(event.target)) setPickerOpen(false);
+}
+document.addEventListener('pointerdown', dismissVoicePicker);
+document.addEventListener('focusin', dismissVoicePicker);
 let lastSentPayload = null;
 let wsReconnectAttempts = 0;
 const WS_MAX_RECONNECT = 5;
@@ -792,6 +830,7 @@ function resetUI() {
 
 async function startRecording() {
   if (isRecording || startBtn.disabled) return;
+  setPickerOpen(false);
   startBtn.disabled = voice.disabled = true;
   wsReconnectAttempts = 0;
   statusEl.textContent = 'Preparing microphone…';

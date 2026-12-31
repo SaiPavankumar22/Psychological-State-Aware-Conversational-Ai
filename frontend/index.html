@@ -23,18 +23,24 @@
   <header>
     <button class="menu" aria-label="Toggle conversation history" onclick="toggleSidebar()"><svg class="icon panel" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3zM9 4v16"/></svg></button>
     <b>Voice studio</b>
-    <label class="picker"><svg class="icon logo" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 10v4M7 6v12M12 2v20M17 7v10M22 10v4"/></svg><span id="voiceLabel">Neerja</span><svg class="icon down" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
-      <select id="voiceSelect" aria-label="Assistant voice"><option value="en-IN-NeerjaNeural">Neerja · expressive</option>
-            <option value="en-US-AriaNeural">Aria · expressive</option>
-            <option value="en-IN-KavyaNeural">Kavya</option>
-            <option value="en-IN-AnanyaNeural">Ananya</option>
-            <option value="en-IN-AashiNeural">Aashi</option>
-            <option value="en-US-AvaMultilingualNeural">Ava</option>
-            <option value="en-US-AndrewMultilingualNeural">Andrew</option>
-            <option value="en-US-EmmaMultilingualNeural">Emma</option>
-            <option value="en-US-BrianMultilingualNeural">Brian</option>
-          </select>
-    </label>
+    <div class="voice-picker">
+      <button class="picker" id="voiceSelect" aria-expanded="false" aria-controls="voiceList" aria-label="Assistant voice: Neerja">
+        <svg class="icon logo" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 10v4M7 6v12M12 2v20M17 7v10M22 10v4"/></svg><span id="voiceLabel">Neerja</span><svg class="icon down" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+      </button>
+      <div id="voiceList" role="group" aria-label="Assistant voices" hidden>
+        <h2>English (India)</h2>
+        <button value="en-IN-NeerjaNeural" aria-pressed="true"><span>Neerja</span><small>Expressive</small></button>
+        <button value="en-IN-KavyaNeural" aria-pressed="false"><span>Kavya</span></button>
+        <button value="en-IN-AnanyaNeural" aria-pressed="false"><span>Ananya</span></button>
+        <button value="en-IN-AashiNeural" aria-pressed="false"><span>Aashi</span></button>
+        <h2>English (US)</h2>
+        <button value="en-US-AriaNeural" aria-pressed="false"><span>Aria</span><small>Expressive</small></button>
+        <button value="en-US-AvaMultilingualNeural" aria-pressed="false"><span>Ava</span></button>
+        <button value="en-US-AndrewMultilingualNeural" aria-pressed="false"><span>Andrew</span></button>
+        <button value="en-US-EmmaMultilingualNeural" aria-pressed="false"><span>Emma</span></button>
+        <button value="en-US-BrianMultilingualNeural" aria-pressed="false"><span>Brian</span></button>
+      </div>
+    </div>
   </header>
   <div class="stage">
     <div class="ring-area">
