@@ -432,6 +432,7 @@ kbd {
   color: var(--muted);
 }
 .toast {
+  pointer-events: none;
   position: fixed;
   bottom: 20px;
   z-index: 5;
@@ -454,6 +455,31 @@ kbd {
   font-size: 16px;
   line-height: 1.65;
   overflow-wrap: anywhere;
+}
+#history {
+  margin-top: 18px;
+}
+#history summary {
+  cursor: pointer;
+  color: var(--green);
+  font-size: 14px;
+  font-weight: 600;
+}
+#pastTurns {
+  max-height: 32svh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+#pastTurns > div {
+  border-bottom: 1px solid var(--line);
+  padding: 12px 20px;
+}
+#pastTurns p + h2 {
+  margin-top: 12px;
+}
+.exchange p {
+  white-space: pre-wrap;
 }
 .exchange > div {
   padding: 18px 22px;

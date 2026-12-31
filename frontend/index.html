@@ -15,7 +15,7 @@
   <h2>Recent</h2>
   <div id="sessionList"></div>
   <footer>
-    <button onclick="exportConversation()"><svg class="icon export" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg> Export session list</button>
+    <button onclick="exportConversation()"><svg class="icon export" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg> Export conversations</button>
     <button onclick="toggleDebugPanels()" id="details" aria-expanded="false"><svg class="icon debug" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h5m4 0h9M3 17h10m4 0h4M12 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg> Diagnostics</button>
   </footer>
 </aside>
@@ -59,6 +59,10 @@
     </div>
     <div id="errorBox" role="alert" class="hidden"></div>
     <section class="exchange">
+      <details id="history" hidden>
+        <summary id="historyTitle">Earlier turns</summary>
+        <div id="pastTurns" tabindex="0" aria-label="Earlier turns"></div>
+      </details>
       <div id="transcriptBox" class="hidden"><h2>You</h2><p id="transcript"></p></div>
       <div id="responseBox" class="hidden"><h2>Sona</h2><p id="response"></p></div>
     </section>

@@ -2,19 +2,21 @@
 
 import asyncio
 import tempfile
+import hashlib
+import secrets
+from pathlib import Path
 import os
 import json
 import base64
 import logging
-import traceback
 import subprocess
-from typing import Dict, TYPE_CHECKING
+from typing import Dict
 import modal
-from datetime import datetime
+from datetime import datetime, timezone
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import HTMLResponse
-from fastapi.middleware.cors import CORSMiddleware
+
 
 # =====================================================
 # LOGGING SETUP
@@ -24,9 +26,6 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
-
-if TYPE_CHECKING:
-    from conversation_state import ConversationState
 
 # =====================================================
 # SESSION LOCKING (Thread-safe state management)
@@ -117,123 +116,114 @@ persistent_sessions = modal.Dict.from_name("conversation-sessions", create_if_mi
 session_metadata = modal.Dict.from_name("session-metadata", create_if_missing=True)
 
 def get_session_lock(session_id: str) -> asyncio.Lock:
-    """Get or create asyncio lock for session (thread-safe)"""
+    """Serialize access within this worker only."""
     if session_id not in session_locks:
         session_locks[session_id] = asyncio.Lock()
     return session_locks[session_id]
 
-def get_session(session_id: str) -> Dict:
-    """Get or create session state with persistence (NOT thread-safe for Modal - see conversation_endpoint)"""
-    try:
-        session_data = persistent_sessions[session_id]
-        logger.info(f"📂 Loaded existing session: {session_id}")
-        
-        from conversation_state import ConversationState
-        from emotional_trends import EmotionalStateTracker
-        from services.tts_azure import TTSController
-        
-        return {
-            "conversation": ConversationState.from_dict(session_data["conversation"]),
-            "emotional_tracker": EmotionalStateTracker.from_dict(session_data["emotional_tracker"]),
-            "tts_controller": TTSController.from_dict(session_data.get("tts_controller", {})),
-        }
-    except KeyError:
-        logger.info(f"✨ Creating new session: {session_id}")
-        from conversation_state import ConversationState
-        from emotional_trends import EmotionalStateTracker
-        from services.tts_azure import TTSController
-        
-        return {
-            "conversation": ConversationState(session_id=session_id),
-            "emotional_tracker": EmotionalStateTracker(),
-            "tts_controller": TTSController(),
-        }
-    except Exception as e:
-        logger.error(f"❌ Error loading session {session_id}: {e}. Creating fresh session.")
-        from conversation_state import ConversationState
-        from emotional_trends import EmotionalStateTracker
-        from services.tts_azure import TTSController
+COOKIE = "sona_browser"
 
-        return {
-            "conversation": ConversationState(session_id=session_id),
-            "emotional_tracker": EmotionalStateTracker(),
-            "tts_controller": TTSController(),
-        }
 
-def save_session(session_id: str, session: Dict):
-    """Save session state to persistent storage"""
-    try:
-        persistent_sessions[session_id] = {
-            "conversation": session["conversation"].to_dict(),
-            "emotional_tracker": session["emotional_tracker"].to_dict(),
-            "tts_controller": session["tts_controller"].to_dict(),
-        }
-        logger.debug(f"💾 Saved session: {session_id}")
-    except Exception as e:
-        logger.error(f"❌ Error saving session {session_id}: {e}")
+def browser_id(request):
+    token = request.cookies.get(COOKIE)
+    if not token:
+        raise HTTPException(403, "Reload Sona with cookies enabled")
+    return hashlib.sha256(token.encode()).hexdigest()
 
-async def update_session_metadata(session_id: str, conversation_state: 'ConversationState', transcript: str = ""):
-    """Update or create session metadata for listing/history (async-safe)"""
-    import time
-    from datetime import datetime
-    
-    try:
-        metadata = session_metadata.get(session_id, {})
-    except Exception:
-        metadata = {}
-    
-    if not metadata.get("title") and transcript:
-        title = transcript[:50].strip()
-        if len(transcript) > 50:
-            title += "..."
-        metadata["title"] = title if title else "New Conversation"
-    elif not metadata.get("title"):
-        metadata["title"] = "New Conversation"
-    
-    metadata.update({
-        "session_id": session_id,
-        "turn_count": conversation_state.dialogue_state.turn_count,
-        "last_updated": datetime.now().isoformat(),
-        "created_at": metadata.get("created_at", datetime.now().isoformat()),
+
+async def owned_metadata(request, session_id):
+    owner = browser_id(request)
+    metadata = await session_metadata.get.aio(session_id)
+    if not metadata or metadata.get("owner") != owner:
+        raise HTTPException(404, "Conversation not found")
+    return metadata
+
+
+def public_metadata(metadata):
+    return {k: v for k, v in metadata.items() if k != "owner"}
+
+
+async def list_sessions(owner):
+    # Modal 1.x exposes an async iterator, not an awaitable list of keys.
+    sessions = [public_metadata(meta) async for _, meta in session_metadata.items.aio()
+                if meta.get("owner") == owner]
+    return sorted(sessions, key=lambda x: x["last_updated"], reverse=True)
+
+
+async def get_session(session_id: str) -> Dict:
+    from conversation_state import ConversationState
+    from emotional_trends import EmotionalStateTracker
+    from services.tts_azure import TTSController
+    from memory_manager import MemoryManager
+
+    data = await persistent_sessions.get.aio(session_id)
+    if data is None:
+        metadata = await session_metadata.get.aio(session_id)
+        if metadata and metadata["turn_count"]:
+            raise RuntimeError("Missing conversation checkpoint")
+        return {"conversation": ConversationState(session_id), "emotional_tracker": EmotionalStateTracker(),
+                "tts_controller": TTSController(), "history": [], "memory_mgr": MemoryManager()}
+    manager = MemoryManager()
+    vars(manager.topic_detector).update(data.get("topic_detector", {}))
+    vars(manager.retrieval_policy).update(data.get("retrieval_policy", {}))
+    return {
+        "conversation": ConversationState.from_dict(data["conversation"]),
+        "emotional_tracker": EmotionalStateTracker.from_dict(data["emotional_tracker"]),
+        "tts_controller": TTSController.from_dict(data.get("tts_controller", {})),
+        "memory_mgr": manager,
+        "history": data["history"],
+    }
+
+
+async def resume_turn(session_id, analysis):
+    """Restore unfinished ASR work without committing a turn on an LLM failure."""
+    from emotional_trends import EmotionalStateTracker
+    session = await get_session(session_id)
+    conv = session["conversation"]
+    if conv.dialogue_state.turn_count + 1 != analysis["turn_count"]:
+        raise RuntimeError("Conversation changed during analysis")
+    session["emotional_tracker"] = EmotionalStateTracker.from_dict(analysis["tracker"])
+    manager = session["memory_mgr"]
+    vars(manager.topic_detector).update(analysis["topic_detector"])
+    vars(manager.retrieval_policy).update(analysis["retrieval_policy"])
+    dialogue = analysis["llm_context"]["dialogue_state"]
+    conv.dialogue_state.primary_topic = dialogue["primary_topic"]
+    conv.dialogue_state.topic_confidence = dialogue["topic_confidence"]
+    return session
+
+
+async def save_session(session_id, session, *, adaptive_state, tts_params, voice_name):
+    """Checkpoint the bounded model context alongside an independent UI archive."""
+    conv = session["conversation"]
+    manager = session["memory_mgr"]
+    history = session["history"]
+    metadata = await session_metadata.get.aio(session_id)
+    if metadata is None:
+        raise RuntimeError("Session no longer exists")
+    turn = conv.recent_turns[-1]
+    history.append({
+        **turn.to_dict(), "turn_count": conv.dialogue_state.turn_count,
+        "adaptive_state": {k: v for k, v in adaptive_state.items() if k != "stability"},
+        "voice_name": voice_name, "tts_params": tts_params,
     })
-    
+    await persistent_sessions.put.aio(session_id, {
+        "conversation": conv.to_dict(), "emotional_tracker": session["emotional_tracker"].to_dict(),
+        "tts_controller": session["tts_controller"].to_dict(), "history": history,
+        "topic_detector": vars(manager.topic_detector), "retrieval_policy": vars(manager.retrieval_policy),
+    })
+    title = history[0]["user_utterance"].strip()
+    metadata.update(title=title[:50] or "New Conversation", turn_count=len(history),
+                    last_updated=datetime.now(timezone.utc).isoformat())
     await session_metadata.put.aio(session_id, metadata)
 
-async def delete_session(session_id: str):
-    """Delete a session and its metadata (async-safe with Modal Dict)"""
-    try:
-        if session_id in persistent_sessions:
-            del persistent_sessions[session_id]
-        if session_id in session_metadata:
-            await session_metadata.delete.aio(session_id)
-        return True
-    except Exception as e:
-        logger.error(f"❌ Error deleting session {session_id}: {e}", exc_info=True)
-        return False
 
-async def list_sessions() -> list:
-    """List all sessions sorted by last updated.
-    
-    Uses keys() + per-key get() which is more reliable than aio.items()
-    across Modal Dict versions.
-    """
-    try:
-        sessions = []
-        keys = await session_metadata.aio.keys()
-        for key in keys:
-            try:
-                metadata = session_metadata.get(key)
-                if metadata:
-                    sessions.append(metadata)
-            except Exception as e:
-                logger.warning(f"⚠️ Skipping session {key}: {e}")
-                continue
-        
-        sessions.sort(key=lambda x: x.get("last_updated", ""), reverse=True)
-        return sessions
-    except Exception as e:
-        logger.error(f"❌ Error listing sessions: {e}", exc_info=True)
-        return []
+async def read_history(metadata):
+    data = await persistent_sessions.get.aio(metadata["session_id"])
+    history = data["history"] if data else []
+    if len(history) != metadata["turn_count"]:
+        raise HTTPException(503, "Conversation history incomplete. Retry later.")
+    return {**public_metadata(metadata), "turns": history}
+
 
 # =====================================================
 # AUDIO UTILITIES
@@ -256,8 +246,10 @@ def webm_to_wav(webm_bytes, output_path: str) -> str:
         output_path
     ]
     
-    subprocess.run(cmd, capture_output=True, check=True)
-    os.remove(webm_temp)
+    try:
+        subprocess.run(cmd, capture_output=True, check=True)
+    finally:
+        os.remove(webm_temp)
     
     return output_path
 
@@ -399,15 +391,16 @@ class ConversationalAI:
         
         from services.services import ASRTextService, AudioEmotionService
         from services.fusion import PsychologicalFusion
-        from memory_manager import MemoryManager
         from memory_orchestrator import MemoryOrchestrator
         
         self.asr_service = ASRTextService()
         self.audio_service = AudioEmotionService()
         self.fusion = PsychologicalFusion()
-        self.memory_mgr = MemoryManager()
         self.memory_orchestrator = MemoryOrchestrator()
         
+        if not os.getenv("QDRANT_URL"):
+            logger.info("Vector memory disabled; session history remains enabled")
+            return
         # Eagerly initialize SentenceTransformer so first request isn't slow
         # Wrapped in try/except — if Qdrant is unreachable at startup,
         # the lazy client property will retry on first actual use.
@@ -442,7 +435,7 @@ class ConversationalAI:
         # Acquire per-session lock to prevent concurrent read-modify-write races
         lock = get_session_lock(session_id)
         async with lock:
-            session = get_session(session_id)
+            session = await get_session(session_id)
             conv_state = session["conversation"]
             emotional_tracker = session["emotional_tracker"]
             tts_controller = session["tts_controller"]
@@ -471,7 +464,7 @@ class ConversationalAI:
             else:
                 transcript = _sanitize_transcript(transcript)
             
-            logger.info(f"📝 Transcript: {transcript}")
+            logger.debug("Transcript received")
             
             text_emotion = asr_result.get('text_emotion', {})
             if not isinstance(text_emotion, dict):
@@ -507,7 +500,7 @@ class ConversationalAI:
                   f"stress={adaptive_state['stress']:.2f}")
             
             # === MEMORY & TOPIC DETECTION ===
-            topic_shifted, new_topic, topic_confidence = self.memory_mgr.update_topic(transcript)
+            topic_shifted, new_topic, topic_confidence = session["memory_mgr"].update_topic(transcript)
             
             if topic_shifted:
                 conv_state.dialogue_state.update_topic(new_topic, topic_confidence)
@@ -523,7 +516,7 @@ class ConversationalAI:
                 logger.info(f"⚡ Emotional shift detected in {shift_dimension}: {emotional_shift_magnitude:.2f}")
             
             # === EVENT-DRIVEN MEMORY RETRIEVAL ===
-            should_retrieve, retrieval_reason = self.memory_mgr.should_retrieve_memory(
+            should_retrieve, retrieval_reason = session["memory_mgr"].should_retrieve_memory(
                 user_query=transcript,
                 topic_changed=topic_shifted,
                 topic_confidence=topic_confidence,
@@ -577,7 +570,7 @@ class ConversationalAI:
             if len(llm_reply) > 800:
                 logger.warning(f"ℹ️ Long LLM response ({len(llm_reply)} chars) - may take longer to synthesize")
             
-            logger.info(f"💬 Response: {llm_reply[:100]}...")
+            logger.debug("Response received")
             
             # === COMPUTE TTS PARAMS ===
             tts_params = tts_controller.compute(adaptive_state, response_text=llm_reply, voice_name=voice_name)
@@ -686,8 +679,7 @@ class ConversationalAI:
             # === SAVE SESSION STATE (locked to prevent concurrent overwrite) ===
             lock = get_session_lock(session_id)
             async with lock:
-                save_session(session_id, session)
-                await update_session_metadata(session_id, conv_state, transcript)
+                await save_session(session_id, session, adaptive_state=adaptive_state, tts_params=tts_params, voice_name=voice_name)
             
             # === PREPARE AUDIO ===
             tts_audio_b64 = ""
@@ -810,7 +802,7 @@ class ConversationalAI:
         
         lock = get_session_lock(session_id)
         async with lock:
-            session = get_session(session_id)
+            session = await get_session(session_id)
             conv_state = session["conversation"]
             emotional_tracker = session["emotional_tracker"]
         
@@ -851,7 +843,7 @@ class ConversationalAI:
             emotional_tracker.update(instant_psychological_state)
             adaptive_state = emotional_tracker.get_adaptive_state()
             
-            topic_shifted, new_topic, topic_confidence = self.memory_mgr.update_topic(transcript)
+            topic_shifted, new_topic, topic_confidence = session["memory_mgr"].update_topic(transcript)
             if topic_shifted:
                 conv_state.dialogue_state.update_topic(new_topic, topic_confidence)
             
@@ -861,7 +853,7 @@ class ConversationalAI:
                 if shift_dimension else 0.0
             )
             
-            should_retrieve, retrieval_reason = self.memory_mgr.should_retrieve_memory(
+            should_retrieve, retrieval_reason = session["memory_mgr"].should_retrieve_memory(
                 user_query=transcript,
                 topic_changed=topic_shifted,
                 topic_confidence=topic_confidence,
@@ -879,12 +871,11 @@ class ConversationalAI:
                     logger.error(f"⚠️ Memory retrieval failed: {e}")
                     memory_context = ""
             
-            # Persist partial state so the next step can pick it up
-            lock2 = get_session_lock(session_id)
-            async with lock2:
-                save_session(session_id, session)
-            
+            # These fields travel only between Modal methods, not to the client.
             return {
+                "tracker": emotional_tracker.to_dict(),
+                "topic_detector": vars(session["memory_mgr"].topic_detector),
+                "retrieval_policy": vars(session["memory_mgr"].retrieval_policy),
                 "transcript": transcript,
                 "text_emotion": text_emotion,
                 "audio_analysis": {
@@ -923,7 +914,7 @@ class ConversationalAI:
         
         lock = get_session_lock(session_id)
         async with lock:
-            session = get_session(session_id)
+            session = await resume_turn(session_id, asr_result)
             conv_state = session["conversation"]
             emotional_tracker = session["emotional_tracker"]
             tts_controller = session["tts_controller"]
@@ -1001,17 +992,10 @@ class ConversationalAI:
             except Exception:
                 tts_audio_b64 = ""
         
-        # Fire-and-forget: save session in background (don't block response)
-        async def _save_session_bg():
-            try:
-                lock2 = get_session_lock(session_id)
-                async with lock2:
-                    save_session(session_id, session)
-                    await update_session_metadata(session_id, conv_state, transcript)
-            except Exception as e:
-                logger.error(f"⚠️ Background session save failed: {e}")
-        asyncio.create_task(_save_session_bg())
-        
+        async with lock:
+            await save_session(session_id, session, adaptive_state=adaptive_state,
+                               tts_params=tts_params, voice_name=voice_name)
+
         return {
             "transcript": transcript,
             "llm_reply": llm_reply,
@@ -1071,14 +1055,14 @@ class ConversationalAI:
         voice_name: str = "en-IN-NeerjaNeural",
     ) -> dict:
         """Step 2a: Generate LLM reply + compute TTS params (no audio synthesis).
-        Checkpoint the turn before returning; extract optional memories in background.
+        Checkpoint the turn before returning; finish optional memory writes before returning.
         Returns text + metadata for immediate display.
         """
         from services.llm_client import psychological_llm_response
         
         lock = get_session_lock(session_id)
         async with lock:
-            session = get_session(session_id)
+            session = await resume_turn(session_id, asr_result)
             conv_state = session["conversation"]
             emotional_tracker = session["emotional_tracker"]
             tts_controller = session["tts_controller"]
@@ -1112,10 +1096,11 @@ class ConversationalAI:
         conv_state.add_turn(transcript, llm_reply, instant_psychological_state,
                             topic=conv_state.dialogue_state.primary_topic)
         async with lock:
-            save_session(session_id, session)
-            await update_session_metadata(session_id, conv_state, transcript)
+            await save_session(session_id, session, adaptive_state=adaptive_state, tts_params=tts_params, voice_name=voice_name)
 
-        async def _background_persist():
+        async def _store_memories():
+            if not os.getenv("QDRANT_URL"):
+                return
             try:
                 previous_topic = conv_state.recent_turns[-2].topic if len(conv_state.recent_turns) > 1 else None
                 memory_decision = self.memory_orchestrator.detect_memory_worthiness(
@@ -1139,9 +1124,9 @@ class ConversationalAI:
                     recent_turns_data = [{"user": t.user_utterance, "ai": t.system_response} for t in conv_state.recent_turns]
                     await asyncio.to_thread(self.memory_orchestrator.extract_semantic_memories, session_id, recent_turns_data, extract_semantic_facts)
             except Exception as e:
-                logger.error(f"⚠️ Background persist failed: {e}")
+                logger.error(f"⚠️ Optional memory write failed: {e}")
         
-        asyncio.create_task(_background_persist())
+        await _store_memories()
         
         logger.info(f"💬 LLM response ready ({len(llm_reply)} chars)")
         
@@ -1322,14 +1307,7 @@ class ConversationalAI:
     def fastapi_app(self):
         """Create FastAPI app with WebSocket endpoint"""
         web_app = FastAPI(title="Conversational AI API")
-        
-        web_app.add_middleware(
-            CORSMiddleware,
-            allow_origins=["*"],
-            allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
+        FRONTEND = Path(__file__).resolve().parents[1] / "frontend" if modal.is_local() else Path("/root/frontend")
         
         # === RATE LIMITING STATE ===
         last_request_time = {}
@@ -1354,17 +1332,17 @@ class ConversationalAI:
         _css_content = ""
         _js_content = ""
         try:
-            with open("/root/frontend/styles.css", "r", encoding="utf-8") as f:
+            with open(FRONTEND / "styles.css", "r", encoding="utf-8") as f:
                 _css_content = f.read()
-            with open("/root/frontend/app.js", "r", encoding="utf-8") as f:
+            with open(FRONTEND / "app.js", "r", encoding="utf-8") as f:
                 _js_content = f.read()
         except FileNotFoundError as e:
             print(f"⚠️ Could not load frontend assets: {e}")
 
         @web_app.get("/")
-        async def root():
+        async def root(request: Request):
             """Serve frontend with CSS and JS embedded inline for reliability"""
-            with open("/root/frontend/index.html", "r", encoding="utf-8") as f:
+            with open(FRONTEND / "index.html", "r", encoding="utf-8") as f:
                 html_content = f.read()
             # Replace external CSS link with inline style
             if _css_content:
@@ -1378,7 +1356,11 @@ class ConversationalAI:
                     '<script src="/static/app.js"></script>',
                     f'<script>{_js_content}</script>'
                 )
-            return HTMLResponse(content=html_content)
+            response = HTMLResponse(content=html_content, headers={"Cache-Control": "no-store"})
+            if not request.cookies.get(COOKIE):
+                response.set_cookie(COOKIE, secrets.token_urlsafe(32), httponly=True,
+                                    secure=request.url.scheme == "https", samesite="strict", max_age=31536000)
+            return response
         
         # Keep static routes as fallback
         from fastapi.responses import FileResponse
@@ -1389,7 +1371,7 @@ class ConversationalAI:
             allowed = {"styles.css", "app.js"}
             if filename not in allowed:
                 raise HTTPException(status_code=404, detail="Not found")
-            file_path = f"/root/frontend/{filename}"
+            file_path = FRONTEND / filename
             if not os.path.exists(file_path):
                 raise HTTPException(status_code=404, detail="Not found")
             media_type = "text/css" if filename.endswith(".css") else "application/javascript"
@@ -1399,37 +1381,49 @@ class ConversationalAI:
         # SESSION MANAGEMENT API ENDPOINTS
         # =====================================================
         
+        @web_app.middleware("http")
+        async def private_responses(request, call_next):
+            response = await call_next(request)
+            if request.url.path.startswith("/api/sessions"):
+                response.headers["Cache-Control"] = "no-store"
+            return response
+
         @web_app.get("/api/sessions")
-        async def get_sessions():
-            """Get all sessions (for history sidebar)"""
-            sessions = await list_sessions()
-            return {"sessions": sessions}
-        
+        async def get_sessions(request: Request):
+            return {"sessions": await list_sessions(browser_id(request))}
+
         @web_app.post("/api/sessions/new")
-        async def create_new_session():
-            """Create a new session and return its ID"""
-            import uuid
-            from conversation_state import ConversationState
-            
-            new_session_id = f"session_{uuid.uuid4().hex[:12]}"
-            
-            await update_session_metadata(
-                new_session_id,
-                ConversationState(session_id=new_session_id),
-                transcript=""
-            )
-            
-            return {"session_id": new_session_id}
-        
+        async def create_new_session(request: Request):
+            sid = "session_" + secrets.token_hex(16)
+            now = datetime.now(timezone.utc).isoformat()
+            meta = dict(owner=browser_id(request), session_id=sid, title="New Conversation",
+                        turn_count=0, created_at=now, last_updated=now)
+            await session_metadata.put.aio(sid, meta)
+            return public_metadata(meta)
+
+        @web_app.get("/api/sessions/export")
+        async def export_sessions(request: Request):
+            sessions = await list_sessions(browser_id(request))
+            return {"exported_at": datetime.now(timezone.utc).isoformat(),
+                    "sessions": [await read_history(meta) for meta in sessions]}
+
+        @web_app.get("/api/sessions/{session_id}")
+        async def history(request: Request, session_id: str):
+            return await read_history(await owned_metadata(request, session_id))
+
         @web_app.delete("/api/sessions/{session_id}")
-        async def delete_session_endpoint(session_id: str):
-            """Delete a session"""
-            success = await delete_session(session_id)
-            if success:
-                return {"success": True, "message": f"Session {session_id} deleted"}
-            else:
-                return {"success": False, "message": "Failed to delete session"}
-        
+        async def delete_session_endpoint(request: Request, session_id: str):
+            await owned_metadata(request, session_id)
+            try:
+                if os.getenv("QDRANT_URL"):
+                    await asyncio.to_thread(self.memory_orchestrator.memory_store.delete_session, session_id)
+                await persistent_sessions.pop.aio(session_id, None)
+                await session_metadata.pop.aio(session_id, None)
+            except Exception:
+                logger.exception("Conversation deletion failed")
+                raise HTTPException(503, "Deletion incomplete. Please retry.")
+            return {"success": True}
+
         # === HEALTH CHECK ENDPOINTS ===
         @web_app.get("/health")
         async def health_check():
@@ -1498,6 +1492,16 @@ class ConversationalAI:
                 session_id = data['session_id']
                 voice_name = data.get('voice_name', 'en-IN-NeerjaNeural')
                 
+                from services.tts_azure import AVAILABLE_VOICES
+                try:
+                    if not isinstance(session_id, str) or voice_name not in AVAILABLE_VOICES:
+                        raise HTTPException(400, "Invalid conversation or voice")
+                    await owned_metadata(websocket, session_id)
+                except HTTPException as exc:
+                    await websocket.send_json({"error": exc.detail})
+                    await websocket.close(code=1008)
+                    return
+
                 if not check_rate_limit(session_id):
                     logger.warning(f"⚠️ Rate limit exceeded for session {session_id}")
                     await websocket.send_json({

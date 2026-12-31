@@ -1,0 +1,9 @@
+# Offline checks only. Modal builds the GPU dependencies in backend/main.py.
+modal==1.7.1
+fastapi
+httpx
+numpy
+azure-cognitiveservices-speech
+qdrant-client>=1.12,<2
+tenacity>=8
+openai

@@ -35,7 +35,7 @@ from qdrant_client.models import (
     Range,
     VectorParams,
 )
-from sentence_transformers import SentenceTransformer
+
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +90,7 @@ class QdrantMemoryStore:
 
     def __init__(self):
         self._client:      Optional[QdrantClient]       = None
-        self._embedder:    Optional[SentenceTransformer] = None
+        self._embedder:    Optional["SentenceTransformer"] = None
         self._initialized: bool  = False
         self._fallback:    bool  = False
         self._last_retry:  float = 0.0           # Used for cooldown before retrying
@@ -144,6 +144,7 @@ class QdrantMemoryStore:
         logger.info("🧠 Initialising memory store...")
 
         # Embedder first (no network)
+        from sentence_transformers import SentenceTransformer
         self._embedder = SentenceTransformer("all-MiniLM-L6-v2")
         logger.info("✅ Sentence transformer loaded")
 
@@ -237,6 +238,8 @@ class QdrantMemoryStore:
 
     @property
     def client(self) -> Optional[QdrantClient]:
+        if not self._initialized and not os.getenv("QDRANT_URL"):
+            return None
         if self._fallback:
             # Allow retry after 60s cooldown
             if time.time() - self._last_retry > 60.0:
@@ -264,7 +267,7 @@ class QdrantMemoryStore:
             return None
 
     @property
-    def embedder(self) -> Optional[SentenceTransformer]:
+    def embedder(self) -> Optional["SentenceTransformer"]:
         if self._fallback:
             return None
         try:
@@ -733,6 +736,18 @@ class QdrantMemoryStore:
     # ------------------------------------------------------------------
     # STATS
     # ------------------------------------------------------------------
+
+    def delete_session(self, session_id: str):
+        """Both collections store the conversation ID as user_id."""
+        from qdrant_client.models import UpdateStatus
+        client = self.client
+        if client is None:
+            raise RuntimeError("Cannot confirm deletion while Qdrant is unavailable")
+        scope = Filter(must=[FieldCondition(key="user_id", match=MatchValue(value=session_id))])
+        for collection in (self.EPISODIC_COLLECTION, self.SEMANTIC_COLLECTION):
+            result = client.delete(collection_name=collection, points_selector=scope, wait=True)
+            if result.status != UpdateStatus.COMPLETED:
+                raise RuntimeError("Memory deletion not confirmed")
 
     def get_memory_stats(self, user_id: str) -> Dict[str, int]:
         """Get per-user memory counts. Returns zeros on failure."""

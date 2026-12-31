@@ -55,7 +55,7 @@ class MemoryOrchestrator:
                    + 0.2 * user_self_reference
                    + 0.2 * novelty_score
         
-        Store only if importance > 0.6
+        Store only if importance > 0.45
         """
         
         # 1. Emotional Intensity (0-1)
@@ -275,7 +275,7 @@ Extract 1-3 key facts about the user (preferences, behaviors, goals):"""
                     memory_id=similar["id"],
                     importance_boost=0.15
                 )
-                print(f"🔄 Reinforced semantic: {fact[:50]}...")
+                print("Reinforced semantic memory")
             else:
                 # Store new
                 memory_id = self.memory_store.store_semantic_memory(
@@ -286,7 +286,7 @@ Extract 1-3 key facts about the user (preferences, behaviors, goals):"""
                     confidence=0.9
                 )
                 stored_ids.append(memory_id)
-                print(f"💾 New semantic: {fact[:50]}...")
+                print("Stored semantic memory")
         
         # Update last extraction time
         self.last_semantic_extraction[user_id] = current_time

@@ -89,35 +89,20 @@ const emotionHistory = [];
 // SESSION PERSISTENCE (localStorage)
 // ============================================================
 
-function generateSessionId() {
-  return 'session_' + Math.random().toString(36).substring(2, 15);
-}
+// Only the selected ID lives in browser storage. The server owns the archive.
+let sessionId = null;
+let sessionsCache = [];
+let sessionsBusy = false;
+let completedTurn = null;
 
-function getOrCreateSessionId() {
-  let id = localStorage.getItem('currentSessionId');
-  if (!id) {
-    id = generateSessionId();
-    localStorage.setItem('currentSessionId', id);
-  }
-  return id;
-}
-
-let sessionId = getOrCreateSessionId();
-
-function getLocalSessions() {
-  try {
-    return JSON.parse(localStorage.getItem('chatSessions') || '[]');
-  } catch {
-    return [];
-  }
-}
-
-function saveLocalSessions(sessions) {
-  localStorage.setItem('chatSessions', JSON.stringify(sessions));
+async function sessionsApi(path = '', method = 'GET') {
+  const response = await fetch(`/api/sessions${path}`, { method, cache: 'no-store' });
+  if (!response.ok) throw new Error(`Session request failed (${response.status})`);
+  return response.json();
 }
 
 function upsertLocalSession(id, title, turns) {
-  const sessions = getLocalSessions();
+  const sessions = sessionsCache;
   const existing = sessions.find((s) => s.session_id === id);
   if (existing) {
     if (title && existing.title === 'New Conversation') existing.title = title.slice(0, 50);
@@ -133,11 +118,6 @@ function upsertLocalSession(id, title, turns) {
     });
   }
   sessions.sort((a, b) => (b.last_updated || '').localeCompare(a.last_updated || ''));
-  saveLocalSessions(sessions.slice(0, 50));
-}
-
-function removeLocalSession(id) {
-  saveLocalSessions(getLocalSessions().filter((s) => s.session_id !== id));
 }
 
 // ============================================================
@@ -145,7 +125,7 @@ function removeLocalSession(id) {
 // ============================================================
 
 function renderSidebar() {
-  let sessions = getLocalSessions();
+  let sessions = sessionsCache;
   const sessionList = $('sessionList');
   const searchInput = $('sessionSearchInput');
 
@@ -192,84 +172,123 @@ $('sessionList').onclick = (event) => {
   else switchToSession(id);
 };
 
-async function loadSessions() {
-  renderSidebar();
+async function sessionAction(action, failure) {
+  if (sessionsBusy) return;
+  if (startBtn.disabled) return showStatus('Finish the current turn first');
+  sessionsBusy = true;
   try {
-    const resp = await fetch('/api/sessions');
-    if (resp.ok) {
-      const data = await resp.json();
-      if (data.sessions && data.sessions.length > 0) {
-        const merged = new Map(getLocalSessions().map((s) => [s.session_id, s]));
-        for (const session of data.sessions) {
-          const local = merged.get(session.session_id);
-          if (!local || session.turn_count > local.turn_count) merged.set(session.session_id, session);
-        }
-        saveLocalSessions(
-          [...merged.values()].sort((a, b) => b.last_updated.localeCompare(a.last_updated)).slice(0, 50),
-        );
-        renderSidebar();
-      }
-    }
+    await action();
   } catch {
-    /* localStorage sidebar works offline */
+    showError(failure);
+  } finally {
+    sessionsBusy = false;
   }
 }
 
-// ============================================================
-// SESSION MANAGEMENT
-// ============================================================
-
-function canNavigate() {
-  if (!startBtn.disabled) return true;
-  showStatus('Finish the current turn first');
-  return false;
-}
-async function createNewSession() {
-  if (!canNavigate()) return;
-  closeSidebar();
-  try {
-    const resp = await fetch('/api/sessions/new', { method: 'POST' });
-    const data = await resp.json();
-    sessionId = data.session_id;
-  } catch {
-    sessionId = 'local_' + Date.now();
-  }
-  localStorage.setItem('currentSessionId', sessionId);
-  upsertLocalSession(sessionId, 'New Conversation', 0);
-  clearConversationUI();
-  renderSidebar();
-  showStatus('New session created', 'success');
-}
-
-function switchToSession(newId) {
-  if (!canNavigate()) return;
-  closeSidebar();
-  if (newId === sessionId) return;
-  sessionId = newId;
-  localStorage.setItem('currentSessionId', sessionId);
+function activateSession(id) {
+  sessionId = id;
+  if (id) localStorage.setItem('sonaSession', id);
+  else localStorage.removeItem('sonaSession');
   clearConversationUI();
   renderSidebar();
 }
 
-async function deleteSession(event, id) {
-  if (!canNavigate()) return;
+function addEarlierTurn(turn) {
+  const item = document.createElement('div');
+  for (const [name, text] of [
+    ['You', turn.user_utterance],
+    ['Sona', turn.system_response],
+  ]) {
+    const heading = document.createElement('h2');
+    heading.textContent = name;
+    const message = document.createElement('p');
+    message.textContent = stripMarkdown(text);
+    item.append(heading, message);
+  }
+  $('pastTurns').append(item);
+  $('history').hidden = false;
+  $('historyTitle').textContent = `Earlier turns (${$('pastTurns').childElementCount})`;
+}
+
+async function restoreSession(id) {
+  const { turns } = await sessionsApi('/' + encodeURIComponent(id));
+  activateSession(id);
+  if (!turns.length) return;
+  for (const turn of turns.slice(0, -1)) addEarlierTurn(turn);
+  $('history').open = turns.length > 1;
+  $('pastTurns').scrollTop = $('pastTurns').scrollHeight;
+  completedTurn = turns.at(-1);
+  transcriptBox.classList.remove('hidden');
+  responseBox.classList.remove('hidden');
+  transcriptEl.textContent = completedTurn.user_utterance;
+  responseEl.textContent = stripMarkdown(completedTurn.system_response);
+  updateState(completedTurn);
+  const option = voiceOptions.find((o) => o.value === completedTurn.voice_name);
+  if (option) selectVoice(option);
+  const t = completedTurn.tts_params;
+  $('voiceDetail').textContent = `${t.mode} · ${t.style} · rate ${t.rate} · pitch ${t.pitch}`;
+  $('memSessionId').textContent = id.slice(0, 12) + '…';
+  $('memTurnCount').textContent = turns.length;
+  for (const turn of turns.slice(-20)) emotionHistory.push({ ...turn.adaptive_state, turn: turn.turn_count });
+  drawSparkline();
+}
+
+function loadSessions() {
+  return sessionAction(async () => {
+    sessionsCache = (await sessionsApi()).sessions;
+    renderSidebar();
+    const current = localStorage.getItem('sonaSession');
+    if (sessionsCache.some((s) => s.session_id === current)) await restoreSession(current);
+  }, 'Could not load saved conversations. Reload to retry.');
+}
+
+async function newSession() {
+  const meta = await sessionsApi('/new', 'POST');
+  if (!meta.session_id) throw new Error('Session was not created');
+  sessionsCache.unshift(meta);
+  return meta.session_id;
+}
+
+function createNewSession() {
+  return sessionAction(async () => {
+    closeSidebar();
+    const id = await newSession();
+    $('sessionSearchInput').value = '';
+    activateSession(id);
+    showStatus('New session created', 'success');
+  }, 'Could not create a conversation. Please retry.');
+}
+
+function switchToSession(id) {
+  return sessionAction(async () => {
+    closeSidebar();
+    await restoreSession(id);
+  }, 'Could not load that conversation. Please retry.');
+}
+
+function deleteSession(event, id) {
   event.stopPropagation();
-  if (!confirm('Delete this conversation?')) return;
-  removeLocalSession(id);
-  try {
-    await fetch(`/api/sessions/${id}`, { method: 'DELETE' });
-  } catch {}
-  if (id === sessionId) await createNewSession();
-  else renderSidebar();
-  showStatus('Session deleted', 'success');
+  return sessionAction(async () => {
+    if (!confirm('Delete this conversation and its saved memories?')) return;
+    const result = await sessionsApi('/' + encodeURIComponent(id), 'DELETE');
+    if (result.success !== true) throw new Error('Deletion not confirmed');
+    sessionsCache = sessionsCache.filter((s) => s.session_id !== id);
+    if (id === sessionId) activateSession(null);
+    else renderSidebar();
+    showStatus('Session deleted', 'success');
+  }, 'Deletion not confirmed. Please retry.');
 }
 
 const originalDebug = $('debugSection').innerHTML;
 function clearConversationUI() {
   reveal++;
+  completedTurn = null;
+  $('pastTurns').replaceChildren();
+  $('history').hidden = true;
+  $('history').open = false;
   emotionHistory.length = 0;
   $('debugSection').innerHTML = originalDebug;
-  turnCount.textContent = getLocalSessions().find((s) => s.session_id === sessionId)?.turn_count || 0;
+  turnCount.textContent = sessionsCache.find((s) => s.session_id === sessionId)?.turn_count || 0;
   modeBadge.textContent = 'Instant';
   document.querySelectorAll('.meters strong').forEach((el) => (el.textContent = '—'));
   document.querySelectorAll('.track div').forEach((el) => (el.style.width = '0'));
@@ -290,21 +309,17 @@ function filterSessions() {
 }
 
 function exportConversation() {
-  const sessions = getLocalSessions();
-  const active = sessions.find((s) => s.session_id === sessionId);
-  const exportData = {
-    exported_at: new Date().toISOString(),
-    session: active || { session_id: sessionId, title: 'Unknown' },
-    all_sessions: sessions,
-  };
-  const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `voice_assistant_${new Date().toISOString().slice(0, 10)}.json`;
-  a.click();
-  URL.revokeObjectURL(url);
-  showStatus('Exported!', 'success');
+  return sessionAction(async () => {
+    const archive = await sessionsApi('/export');
+    const blob = new Blob([JSON.stringify(archive, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `sona_${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    showStatus('Conversation export prepared', 'success');
+  }, 'Export failed. Please retry.');
 }
 
 function toggleDebugPanels() {
@@ -323,12 +338,14 @@ function toggleDebugPanels() {
 // STATUS / THINKING
 // ============================================================
 
+let toastTimer;
 function showError(message) {
   const text = message.startsWith('❌') ? message : '❌ ' + message;
   errorBox.textContent = text;
   errorBox.className = 'toast error';
   errorBox.classList.remove('hidden');
-  setTimeout(() => errorBox.classList.add('hidden'), 5000);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => errorBox.classList.add('hidden'), 5000);
 }
 
 function showStatus(message, type = 'info') {
@@ -336,7 +353,8 @@ function showStatus(message, type = 'info') {
   errorBox.textContent = (icons[type] || '') + ' ' + message;
   errorBox.className = `toast ${type}`;
   errorBox.classList.remove('hidden');
-  setTimeout(() => errorBox.classList.add('hidden'), 3000);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => errorBox.classList.add('hidden'), 3000);
 }
 
 function showThinking(text) {
@@ -683,6 +701,11 @@ function connectWebSocket() {
         if (data.status === 'transcript') {
           hideThinking();
           showThinking('Generating response...');
+          if (completedTurn) {
+            addEarlierTurn(completedTurn);
+            completedTurn = null;
+            $('history').open = false;
+          }
           lastSentPayload = null;
           transcriptBox.classList.remove('hidden');
           transcriptEl.textContent = data.transcript;
@@ -700,6 +723,7 @@ function connectWebSocket() {
           transcriptBox.classList.remove('hidden');
           transcriptEl.textContent = data.transcript;
           responseBox.classList.remove('hidden');
+          completedTurn = { user_utterance: data.transcript, system_response: data.llm_reply };
           fullReply = data.llm_reply_clean || data.llm_reply;
           const t = data.tts_params;
           if (t) $('voiceDetail').textContent = `${t.mode} · ${t.style} · rate ${t.rate} · pitch ${t.pitch}`;
@@ -829,14 +853,14 @@ function resetUI() {
 // ============================================================
 
 async function startRecording() {
-  if (isRecording || startBtn.disabled) return;
+  if (isRecording || startBtn.disabled || sessionsBusy) return;
   setPickerOpen(false);
   startBtn.disabled = voice.disabled = true;
+  clearTimeout(toastTimer);
+  errorBox.classList.add('hidden');
   wsReconnectAttempts = 0;
   statusEl.textContent = 'Preparing microphone…';
   try {
-    transcriptBox.classList.add('hidden');
-    responseBox.classList.add('hidden');
     hideThinking();
 
     stream = await navigator.mediaDevices.getUserMedia({
@@ -869,6 +893,11 @@ async function startRecording() {
         const base64Audio = btoa(
           new Uint8Array(arrayBuffer).reduce((data, byte) => data + String.fromCharCode(byte), ''),
         );
+        if (!sessionId) {
+          sessionId = await newSession();
+          localStorage.setItem('sonaSession', sessionId);
+          renderSidebar();
+        }
         const selectedVoice = $('voiceSelect').value;
         const payload = JSON.stringify({
           audio: base64Audio,
@@ -937,7 +966,7 @@ document.addEventListener('keydown', (e) => {
     cancelRecording();
     return;
   }
-  if (e.target.matches('input, textarea, select, button:not(#startBtn):not(#stopBtn)')) return;
+  if (e.target.matches('input, textarea, select, summary, button:not(#startBtn):not(#stopBtn)')) return;
   if (e.code === 'Space' && !e.repeat) {
     e.preventDefault();
     if (isRecording) stopRecording();
